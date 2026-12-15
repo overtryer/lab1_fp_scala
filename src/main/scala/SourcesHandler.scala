@@ -2,166 +2,196 @@ import java.nio.file.Paths
 import java.time.Instant
 
 class SourcesHandler extends CommandHandler:
+
   def execute(state: AppState, ctx: AppContext): IO[AppState] =
     state match
       case AppState.Opened(session) =>
-        ctx.ui.println("Текущие источники:")
-          .flatMap { _ =>
-            session.sources.zipWithIndex.foldLeft(IO(())) {
-              case (acc, (s, idx)) =>
-                acc.flatMap { _ =>
-                  val status = if s.enabled then "ВКЛЮЧЕН" else "ОТКЛЮЧЕН"
+        for
+          _ <- showSources(ctx, session.sources)
+          _ <- showManagementMenu(ctx)
+          action <- readAction(ctx, session)
 
-                  ctx.ui.println(s"${idx + 1}. ${s.path} [$status]")
-                    .flatMap { _ =>
-                      ctx.ui.println(
-                        s"   Последняя копия: ${s.lastBackup.map(formatMinute).getOrElse("—")}"
-                      )
-                    }
-                }
-            }
-              .flatMap { _ =>
-                ctx.ui.println("\nУправление:")
-                  .flatMap(_ => ctx.ui.println("1. Добавить"))
-                  .flatMap(_ => ctx.ui.println("2. Отключить/Включить"))
-                  .flatMap(_ => ctx.ui.println("3. Удалить"))
-                  .flatMap(_ => ctx.ui.println("4. Изменить настройки"))
-                  .flatMap(_ => ctx.ui.println("0. Назад"))
-                  .flatMap(_ => ctx.ui.print("Выбор: "))
-              }
-          }
-          .flatMap { _ =>
-            ctx.ui.readLineTrimmed()
-          }
-          .flatMap { choice =>
-            SourceAction.parseKind(choice) match
-              case Left(err) =>
-                IO(Left(err))
-
-              case Right(SourceAction.Kind.Add) =>
-                IO(Right(SourceAction.Add))
-
-              case Right(SourceAction.Kind.Back) =>
-                IO(Right(SourceAction.Back))
-
-              case Right(kind) =>
-                ctx.ui.print("Введите номер источника: ")
-                  .flatMap { _ =>
-                    ctx.ui.readLineTrimmed()
-                  }
-                  .flatMap { input =>
-                    IO {
-                      SourceAction.parseIndex(input, session.sources.size)
-                        .map(idx => SourceAction.combine(kind, idx))
-                    }
-                  }
-          }
-          .flatMap {
-            case Left(parseErr) =>
-              ctx.ui.println(ParseErrorRender.render(parseErr))
+          result <- action match
+            case Left(err) =>
+              ctx.ui.println(ParseErrorRender.render(err))
                 .map(_ => state)
 
             case Right(SourceAction.Back) =>
               IO(state)
 
             case Right(action) =>
-              action match
-                case SourceAction.Toggle(idx) =>
-                  IO(BusinessLogic.toggleSource(session, idx))
-
-                case SourceAction.Remove(idx) =>
-                  IO(BusinessLogic.removeSource(session, idx))
-
-                case SourceAction.Add =>
-                  ctx.ui.println("Введите путь к папке:")
-                    .flatMap { _ =>
-                      ctx.ui.readLineTrimmed()
-                    }
-                    .flatMap { path =>
-                      IO {
-                        BusinessLogic.addSource(session, Paths.get(path))
-                      }
-                    }
-
-                case SourceAction.Edit(idx) =>
-                  val src = session.sources(idx - 1)
-
-                  ctx.ui.println(
-                      s"Включать вложенные каталоги? (y/n) (сейчас: ${src.recursive}):"
-                    )
-                    .flatMap { _ =>
-                      ctx.ui.readLineTrimmed()
-                    }
-                    .flatMap { recInput =>
-                      val newRec = recInput.toLowerCase == "y"
-
-                      ctx.ui.println(
-                          s"Исключения через запятую (сейчас: ${src.exclusions.map(_.pattern).mkString(", ")}):"
-                        )
-                        .flatMap { _ =>
-                          ctx.ui.readLineTrimmed()
-                        }
-                        .flatMap { exStr =>
-                          val newExclusions =
-                            if exStr.isEmpty then Nil
-                            else exStr.split(",").map(s => Glob(s.trim)).toList
-
-                          IO {
-                            BusinessLogic.editSource(session, idx, newRec, newExclusions)
-                          }
-                        }
-                    }
-
-                case SourceAction.Back =>
-                  IO(Right(session))
-
-                case _ =>
-                  IO(Right(session))
-
-            .flatMap {
-              case Left(err) =>
-                ctx.ui.println(s"Ошибка: ${err.message}")
-                  .map(_ => state)
-
-              case Right(updated) =>
-                if updated.sources != session.sources then
-                  IO {
-                    ctx.storage.saveSession(updated, Map.empty, session.key, ctx.config)
-                  }
-                    .flatMap {
-                      case Right(_) =>
-                        ctx.ui.println("Источники обновлены.")
-                          .flatMap { _ =>
-                            IO {
-                              ctx.logger.info("Конфигурация источников сохранена")
-                            }
-                          }
-                          .flatMap { _ =>
-                            updated.sources.zipWithIndex.foldLeft(IO(())) {
-                              case (acc, (s, idx)) =>
-                                acc.flatMap { _ =>
-                                  val status = if s.enabled then "включен" else "ОТКЛЮЧЕН"
-                                  ctx.ui.println(s"  ${idx + 1}. ${s.path} [$status]")
-                                }
-                            }
-                          }
-                          .map(_ => AppState.Opened(updated))
-
-                      case Left(err) =>
-                        ctx.ui.println(s"Ошибка сохранения: ${err.message}")
-                          .flatMap { _ =>
-                            IO {
-                              ctx.logger.error(
-                                s"Не удалось сохранить источники: ${err.message}"
-                              )
-                            }
-                          }
-                          .map(_ => state)
-                    }
-                else
-                  IO(AppState.Opened(updated))
-            }
-          }
+              performAction(ctx, session, action)
+                .flatMap(handleActionResult(state, ctx, session, _))
+        yield result
 
   private def formatMinute(i: Instant): String =
     i.toString.take(16).replace("T", " ")
+
+  private def showSource( // для одного источника
+                          ctx: AppContext,
+                          source: Source,
+                          idx: Int
+                        ): IO[Unit] =
+    val status =
+      if source.enabled then "ВКЛЮЧЕН"
+      else "ОТКЛЮЧЕН"
+
+    for
+      _ <- ctx.ui.println(s"${idx + 1}. ${source.path} [$status]")
+      _ <- ctx.ui.println(
+        s"   Последняя копия: ${source.lastBackup.map(formatMinute).getOrElse("—")}"
+      )
+    yield ()
+
+  private def showSources(
+                           ctx: AppContext,
+                           sources: List[Source]
+                         ): IO[Unit] =
+    for
+      _ <- ctx.ui.println("Текущие источники:")
+      _ <- sources.zipWithIndex.foldLeft(IO(())) {
+        case (acc, (source, idx)) =>
+          acc.flatMap(_ => showSource(ctx, source, idx))
+      }
+    yield ()
+
+  private def showUpdatedSources(
+                                  ctx: AppContext,
+                                  sources: List[Source]
+                                ): IO[Unit] =
+    sources.zipWithIndex.foldLeft(IO(())) {
+      case (acc, (source, idx)) =>
+        val status =
+          if source.enabled then "включен"
+          else "ОТКЛЮЧЕН"
+
+        acc.flatMap { _ =>
+          ctx.ui.println(
+            s"  ${idx + 1}. ${source.path} [$status]"
+          )
+        }
+    }
+
+  private def showManagementMenu(
+                                  ctx: AppContext
+                                ): IO[Unit] =
+    for
+      _ <- ctx.ui.println("\nУправление:")
+      _ <- ctx.ui.println("1. Добавить")
+      _ <- ctx.ui.println("2. Отключить/Включить")
+      _ <- ctx.ui.println("3. Удалить")
+      _ <- ctx.ui.println("4. Изменить настройки")
+      _ <- ctx.ui.println("0. Назад")
+      _ <- ctx.ui.print("Выбор: ")
+    yield ()
+
+  private def readAction(
+                          ctx: AppContext,
+                          session: StorageSession
+                        ): IO[Either[ParseError, SourceAction]] =
+    for
+      choice <- ctx.ui.readLineTrimmed()
+
+      action <- SourceAction.parseKind(choice) match
+        case Left(err) =>
+          IO(Left(err))
+
+        case Right(SourceAction.Kind.Add) =>
+          IO(Right(SourceAction.Add))
+
+        case Right(SourceAction.Kind.Back) =>
+          IO(Right(SourceAction.Back))
+
+        case Right(kind) =>
+          for
+            _ <- ctx.ui.print("Введите номер источника: ")
+            input <- ctx.ui.readLineTrimmed()
+          yield SourceAction.parseIndex(input, session.sources.size)
+            .map(idx => SourceAction.combine(kind, idx))
+    yield action
+
+  private def performAction(
+                             ctx: AppContext,
+                             session: StorageSession,
+                             action: SourceAction
+                           ): IO[Either[AppError, StorageSession]] =
+    action match
+      case SourceAction.Toggle(idx) =>
+        IO(BusinessLogic.toggleSource(session, idx))
+
+      case SourceAction.Remove(idx) =>
+        IO(BusinessLogic.removeSource(session, idx))
+
+      case SourceAction.Add =>
+        for
+          _ <- ctx.ui.println("Введите путь к папке:")
+          path <- ctx.ui.readLineTrimmed()
+        yield BusinessLogic.addSource(session, Paths.get(path))
+
+      case SourceAction.Edit(idx) =>
+        val source = session.sources(idx - 1)
+
+        for
+          _ <- ctx.ui.println(
+            s"Включать вложенные каталоги? (y/n) (сейчас: ${source.recursive}):"
+          )
+          recursiveInput <- ctx.ui.readLineTrimmed()
+
+          _ <- ctx.ui.println(
+            s"Исключения через запятую (сейчас: ${source.exclusions.map(_.pattern).mkString(", ")}):"
+          )
+          exclusionsInput <- ctx.ui.readLineTrimmed()
+
+          newExclusions =
+            if exclusionsInput.isEmpty then Nil
+            else exclusionsInput.split(",").map(s => Glob(s.trim)).toList
+
+        yield BusinessLogic.editSource(
+          session,
+          idx,
+          recursiveInput.toLowerCase == "y",
+          newExclusions
+        )
+
+      case SourceAction.Back =>
+        IO(Right(session))
+
+
+  private def handleActionResult(
+                                  state: AppState,
+                                  ctx: AppContext,
+                                  session: StorageSession,
+                                  result: Either[AppError, StorageSession]
+                                ): IO[AppState] =
+    result match
+      case Left(err) =>
+        ctx.ui.println(s"Ошибка: ${err.message}")
+          .map(_ => state)
+
+      case Right(updated) =>
+        if updated.sources != session.sources then
+          IO {
+            ctx.storage.saveSession(
+              updated,
+              Map.empty,
+              session.key,
+              ctx.config
+            )
+          }.flatMap {
+            case Right(_) =>
+              for
+                _ <- ctx.ui.println("Источники обновлены.")
+                _ <- ctx.logger.info("Конфигурация источников сохранена")
+                _ <- showUpdatedSources(ctx, updated.sources)
+              yield AppState.Opened(updated)
+
+            case Left(err) =>
+              for
+                _ <- ctx.ui.println(s"Ошибка сохранения: ${err.message}")
+                _ <- ctx.logger.error(
+                  s"Не удалось сохранить источники: ${err.message}"
+                )
+              yield state
+          }
+        else
+          IO(AppState.Opened(updated))

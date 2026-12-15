@@ -4,11 +4,13 @@ class InfoHandler extends CommandHandler:
       case AppState.Opened(session) =>
         BusinessLogic.infoLines(session)
           .foldLeft(IO(state)) { (acc, line) =>
-            acc.flatMap(_ => ctx.ui.println(line).map(_ => state))
+            acc.flatMap { _ =>
+              ctx.ui.println(line).map(_ => state)
+            }
           }
+
       case AppState.NoStorage =>
-        ctx.ui.println("Сначала откройте или создайте хранилище.")
-          .flatMap(_ =>
-            ctx.logger.warn("Команда отклонена: хранилище не открыто")
-              .map(_ => state)
-          )
+        for
+          _ <- ctx.ui.println("Сначала откройте или создайте хранилище.")
+          _ <- ctx.logger.warn("Команда отклонена: хранилище не открыто")
+        yield state
