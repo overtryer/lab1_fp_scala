@@ -1,10 +1,9 @@
-import scala.annotation.tailrec
-
 object App:
 
   def run(config: AppConfig, logger: Logger, ui: Ui): Unit =
     val scanner = new Scanner(config.hashAlgorithm)
     val ctx = AppContext(config, logger, ui, new ZipStorageService, scanner)
+
     val handlers: Map[Command, CommandHandler] = Map(
       Command.Info -> new InfoHandler,
       Command.Versions -> new VersionsHandler,
@@ -17,36 +16,64 @@ object App:
       Command.Restore -> new RestoreHandler,
       Command.Backup -> new BackupHandler
     )
-    
-    @tailrec
-    def loop(state: AppState): Unit =
-      printMenu(ui)
-      ui.readLine() match
+
+    var state: AppState = AppState.NoStorage
+    var running = true
+
+    while running do
+      printMenu(ui).unsafeRunSync()
+
+      ui.readLine().unsafeRunSync() match
         case None =>
-          ()
+          running = false
 
         case Some(line) =>
           Command.parse(line) match
             case Left(err) =>
               val msg = ParseErrorRender.render(err)
-              ui.println(msg)
-              logger.warn(s"Некорректный ввод: $msg")
-              loop(state)
+
+              ui.println(msg).unsafeRunSync()
+              logger.warn(s"Некорректный ввод: $msg").unsafeRunSync()
 
             case Right(Command.Exit) =>
-              ui.println("До свидания.")
-              ()
+              ui.println("До свидания.").unsafeRunSync()
+              running = false
 
             case Right(cmd) =>
-              val nextState = handleCommand(cmd, state, ctx, handlers)
-              loop(nextState)
-    
-    loop(AppState.NoStorage)
+              state = handleCommand(cmd, state, ctx, handlers)
+                .unsafeRunSync()
 
-  private def handleCommand(cmd: Command, state: AppState, ctx: AppContext, handlers: Map[Command, CommandHandler]): AppState =
+  private def handleCommand(
+                             cmd: Command,
+                             state: AppState,
+                             ctx: AppContext,
+                             handlers: Map[Command, CommandHandler]
+                           ): IO[AppState] =
     handlers.get(cmd) match
-      case Some(handler) => handler.execute(state, ctx)
+      case Some(handler) =>
+        handler.execute(state, ctx)
+
       case None =>
         ctx.ui.println("Команда не реализована.")
-        ctx.logger.warn("Команда не реализована")
-        state
+          .flatMap { _ =>
+            ctx.logger.warn("Команда не реализована")
+          }
+          .map(_ => state)
+
+  def printMenu(ui: Ui): IO[Unit] =
+    ui.println()
+      .flatMap(_ => ui.println("=== Меню ==="))
+      .flatMap { _ =>
+        Command.menuItems.zipWithIndex.foldLeft(IO(())) {
+          case (acc, (cmd, i)) =>
+            acc.flatMap { _ =>
+              ui.println(f"${i + 1}%2d. ${cmd.title}")
+            }
+        }
+      }
+      .flatMap { _ =>
+        ui.println(f"${Command.exitNumber}%2d. ${Command.Exit.title}")
+      }
+      .flatMap { _ =>
+        ui.print("Выберите пункт: ")
+      }

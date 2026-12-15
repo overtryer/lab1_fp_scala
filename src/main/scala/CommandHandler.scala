@@ -7,4 +7,4 @@ final case class AppContext(
                            )
 
 trait CommandHandler:
-  def execute(state: AppState, ctx: AppContext): AppState
+  def execute(state: AppState, ctx: AppContext): IO[AppState]

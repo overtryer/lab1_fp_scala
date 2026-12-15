@@ -1,25 +1,57 @@
 class VerifyHandler extends CommandHandler:
-  def execute(state: AppState, ctx: AppContext): AppState =
+
+  def execute(state: AppState, ctx: AppContext): IO[AppState] =
     state match
       case AppState.Opened(session) =>
         ctx.ui.println("Проверка целостности...")
-        ctx.logger.info("Начало проверки целостности")
-        
-        val errors = BusinessLogic.verifyFiles(ctx.storage, session, ctx.scanner)
-
-        if errors.isEmpty then
-          ctx.ui.println(s"Целостность в порядке. Проверено: ${session.manifest.files.size}")
-          ctx.logger.info(s"Проверка целостности пройдена. Проверено: ${session.manifest.files.size}")
-        else
-          errors.foreach { msg =>
-            ctx.ui.println(msg)
-            ctx.logger.error(msg)
+          .flatMap { _ =>
+            ctx.logger.info("Начало проверки целостности")
           }
-          ctx.ui.println(s"Ошибок: ${errors.size} из ${session.manifest.files.size}")
-          ctx.logger.error(s"Проверка целостности завершилась с ${errors.size} ошибками")
-        state
+          .flatMap { _ =>
+            IO {
+              BusinessLogic.verifyFiles(ctx.storage, session, ctx.scanner)
+            }
+          }
+          .flatMap { errors =>
+            if errors.isEmpty then
+              ctx.ui.println(
+                  s"Целостность в порядке. Проверено: ${session.manifest.files.size}"
+                )
+                .flatMap { _ =>
+                  ctx.logger.info(
+                    s"Проверка целостности пройдена. Проверено: ${session.manifest.files.size}"
+                  )
+                }
+                .map(_ => state)
+            else
+              IO {
+                errors.foreach(ctx.ui.println)
+                errors.foreach(ctx.logger.error)
+              }
+              errors.foldLeft(IO(())) { (acc, msg) =>
+                  acc.flatMap { _ =>
+                    ctx.ui.println(msg)
+                      .flatMap { _ =>
+                        ctx.logger.error(msg)
+                      }
+                  }
+                }
+                .flatMap { _ =>
+                  ctx.ui.println(
+                    s"Ошибок: ${errors.size} из ${session.manifest.files.size}"
+                  )
+                }
+                .flatMap { _ =>
+                  ctx.logger.error(
+                    s"Проверка целостности завершилась с ${errors.size} ошибками"
+                  )
+                }
+                .map(_ => state)
+          }
 
       case AppState.NoStorage =>
         ctx.ui.println("Сначала откройте или создайте хранилище.")
-        ctx.logger.warn("Команда отклонена: хранилище не открыто")
-        state
+          .flatMap { _ =>
+            ctx.logger.warn("Команда отклонена: хранилище не открыто")
+          }
+          .map(_ => state)
